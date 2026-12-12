@@ -36,34 +36,61 @@ class Cache:
 
     def __init__(self, index, capacity=DEFAULT_CAPACITY):
         self._index = index
-        self._capacity = max(1, int(capacity))
+        self._capacity = max(0, int(capacity))
         self._items = {}
 
     def lookup(self, kind, value, meter=None):
         bump(meter, "query_ops")
-        slot = self._items.get(value)
-        if slot is None:
+        slot = self._items.get((kind, value))
+        if slot is None or slot["version"] != self._index.version:
             bump(meter, "cache_misses")
             return None
         bump(meter, "cache_hits")
-        return slot["stat"]
+        stat = slot["stat"]
+        return {"n": stat["n"], "top": list(stat["top"])}
 
     def store(self, kind, value, stat, meter=None):
-        self._items[value] = {"kind": kind, "stat": stat}
+        if self._capacity <= 0:
+            return
+        key = (kind, value)
+        entry = {
+            "kind": kind,
+            "version": self._index.version,
+            "stat": {"n": int(stat["n"]), "top": list(stat["top"])},
+        }
+        if key in self._items:
+            self._items[key] = entry
+            return
+        self._items[key] = entry
+        while len(self._items) > self._capacity:
+            self._items.pop(next(iter(self._items)))
 
     def peek(self, kind, value):
-        slot = self._items.get(value)
-        return None if slot is None else slot["stat"]
+        slot = self._items.get((kind, value))
+        if slot is None or slot["version"] != self._index.version:
+            return None
+        return {"n": slot["stat"]["n"], "top": list(slot["stat"]["top"])}
 
     def clear(self):
         self._items.clear()
 
     def entries(self):
-        return [(slot["kind"], value, slot["stat"]["n"], slot["stat"]["top"])
-                for value, slot in self._items.items()]
+        version = self._index.version
+        live = [(slot["kind"], value, slot["stat"]["n"], list(slot["stat"]["top"]))
+                for (kind, value), slot in self._items.items()
+                if slot["version"] == version]
+        live.sort(key=lambda item: (item[0], item[1]))
+        return live
+
+    def encode(self):
+        """Raw deterministic encoding of the live entries, without the header."""
+        lines = []
+        for kind, value, n, top in self.entries():
+            lines.append("\t".join((kind, value, str(n), ";".join(top))))
+        return "\n".join(lines).encode("utf-8")
 
     def dump(self, meter=None):
-        payload = [[kind, value, n, top] for kind, value, n, top in self.entries()]
-        return HEADER + json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        packed = zlib.compressobj(9, zlib.DEFLATED, -15)
+        return HEADER + packed.compress(self.encode()) + packed.flush()
 
 

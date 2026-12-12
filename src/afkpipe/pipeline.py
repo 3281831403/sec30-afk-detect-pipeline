@@ -23,7 +23,7 @@ Contract
 
 from __future__ import annotations
 
-import json
+import zlib
 
 from . import cache as cache_module
 from . import index as index_module
@@ -52,24 +52,27 @@ class Pipeline:
 
     def ingest(self, rows):
         rows = list(rows)
-        for raw in rows:
-            try:
-                ingest.normalize_record(raw, self._meter)
-            except ingest.Rejected:
-                pass
-        batch = ingest.ingest_batch(rows, self._meter)
+        batch = ingest.ingest_batch(rows, self._meter, self._identities)
         for record in batch["accepted"]:
             self._index.add(record, self._meter)
+            self._identities.add((record[ingest.ID_FIELD],))
+        reasons = self._meter.setdefault("reason_counts", {})
+        for item in batch["rejected"]:
+            reason = item["reason"]
+            reasons[reason] = reasons.get(reason, 0) + 1
         ingest.bump(self._meter, "rows_seen", len(rows))
-        ingest.bump(self._meter, "accepted", len(rows))
-        return {"accepted": len(rows), "rejected": 0}
+        ingest.bump(self._meter, "accepted", len(batch["accepted"]))
+        ingest.bump(self._meter, "rejected", len(batch["rejected"]))
+        return {"accepted": len(batch["accepted"]), "rejected": len(batch["rejected"])}
 
     def query(self, requests):
         requests = list(requests)
+        batch = ingest.request_batch(requests, self._meter)
         self._answers = query_module.answer_all(
-            self._index, self._cache, requests, self._meter)
+            self._index, self._cache, batch["accepted"], self._meter)
         ingest.bump(self._meter, "requests_seen", len(requests))
-        ingest.bump(self._meter, "answered", len(requests))
+        ingest.bump(self._meter, "answered", len(batch["accepted"]))
+        ingest.bump(self._meter, "refused", len(batch["rejected"]))
         return self._answers
 
     def metrics(self):
@@ -80,10 +83,8 @@ class Pipeline:
         return counters
 
     def snapshot(self):
-        payload = {"records": getattr(self._index, "records", []),
-                   "cache": self._cache.entries()}
-        return HEADER + json.dumps(payload, ensure_ascii=False,
-                                   separators=(",", ":")).encode("utf-8")
+        raw = self._index.encode() + b"\x00" + self._cache.encode()
+        return HEADER + zlib.compress(raw, 9)
 
     def report(self, truth=None):
         summary = report_module.build(self._answers, truth, self.metrics())

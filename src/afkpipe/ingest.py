@@ -116,7 +116,7 @@ def _read(name, value):
 
 
 def normalize_record(raw, meter=None):
-    """Copy one raw record field by field."""
+    """Fold one raw record into its canonical form, field by field."""
     if not isinstance(raw, dict):
         bump(meter, "ingest_ops", len(SCHEMA))
         raise Rejected("not-a-mapping")
@@ -125,10 +125,7 @@ def normalize_record(raw, meter=None):
         bump(meter, "ingest_ops")
         if name not in raw:
             raise Rejected("missing:" + name)
-        value = raw[name]
-        if isinstance(value, str):
-            value = value.strip().lower()
-        out[name] = value
+        out[name] = _read(name, raw[name])
     return out
 
 
@@ -144,14 +141,32 @@ def _facet_value(field, value):
 
 
 def normalize_request(raw, meter=None):
-    """Copy one raw probe field by field."""
+    """Fold one raw probe into its canonical form."""
     if not isinstance(raw, dict):
         raise Rejected("not-a-mapping")
+    for name in ("rid", "facet", "key", "want"):
+        if name not in raw:
+            raise Rejected("missing:" + name)
+    rid = raw["rid"]
+    if not isinstance(rid, str) or not rid.strip():
+        raise Rejected("bad:rid")
+    facet = raw["facet"]
+    if not isinstance(facet, str):
+        raise Rejected("bad:facet")
+    facet = facet.strip().lower()
+    if facet not in FACETS:
+        raise Rejected("bad:facet")
+    key = _facet_value(facet, raw["key"])
+    want = raw["want"]
+    if isinstance(want, bool) or not isinstance(want, int):
+        raise Rejected("bad:want")
+    if not 1 <= want <= MAX_HEAD:
+        raise Rejected("bad:want")
     return {
-        "rid": raw.get("rid"),
-        "facet": raw.get("facet"),
-        "key": raw.get("key"),
-        "want": raw.get("want"),
+        "rid": rid.strip(),
+        "facet": facet,
+        "key": key,
+        "want": int(want),
     }
 
 
@@ -159,15 +174,22 @@ def _identity(item):
     return tuple(item[name] for name in IDENTITY)
 
 
-def _split(items, fold, charge, identity, identity_of, seen=None):
+def _split(items, fold, charge, identity, identity_of, seen=None, dedup=True):
     accepted = []
     rejected = []
+    local = set()
     for position, raw in enumerate(items):
         try:
             item = fold(raw)
         except Rejected as exc:
             rejected.append({"index": position, "reason": str(exc)})
             continue
+        if dedup:
+            marker = identity_of(item)
+            if marker in local or (seen is not None and marker in seen):
+                rejected.append({"index": position, "reason": "duplicate:" + identity})
+                continue
+            local.add(marker)
         charge()
         accepted.append(item)
     return {"accepted": accepted, "rejected": rejected}
@@ -186,11 +208,13 @@ def ingest_batch(rows, meter=None, seen=None):
 
 
 def request_batch(requests, meter=None):
-    """Canonicalise a batch of probes, dropping repeats and bad ones."""
+    """Canonicalise a batch of probes, dropping the bad ones."""
     return _split(
         list(requests),
         lambda raw: normalize_request(raw, meter),
         lambda: None,
         "rid",
         lambda item: item["rid"],
+        None,
+        False,
     )

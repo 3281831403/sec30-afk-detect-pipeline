@@ -37,7 +37,7 @@ import zlib
 
 from .ingest import ID_FIELD, bump
 
-KINDS = ('channel', 'riskb')
+KINDS = ('channel', 'verdict', 'idleb', 'inputb', 'riskb')
 TOP = 6
 HEADER = b"ADI1"
 
@@ -101,51 +101,60 @@ class Index:
 
     def __init__(self):
         self._stats = {}
-        self.records = []
         self.version = 0
 
     def add(self, record, meter=None):
-        self.records.append(record)
-        bump(meter, "index_ops", 8)
-        for _round in range(2):
-            for kind in KINDS:
-                bump(meter, "index_ops")
-                value = key_of(kind, record)
-                cell = self._stats.get((kind, value))
-                if cell is None:
-                    cell = [0, []]
-                    self._stats[(kind, value)] = cell
-                cell[0] += 1
-                _offer(cell[1], record)
+        for kind in KINDS:
+            bump(meter, "index_ops")
+            value = key_of(kind, record)
+            cell = self._stats.get((kind, value))
+            if cell is None:
+                cell = [0, []]
+                self._stats[(kind, value)] = cell
+            cell[0] += 1
+            _offer(cell[1], record)
         self.version += 1
 
     def entries(self):
         return len(self._stats)
 
     def keys(self):
-        return list(self._stats)
+        return sorted(self._stats)
 
     def examine(self, kind, value, meter=None):
         cell = self._stats.get((kind, value))
         if cell is None:
             return {"n": 0, "top": []}
-        return {"n": int(cell[0]), "top": cell[1]}
+        return {"n": int(cell[0]), "top": [rid for _rank, rid in cell[1]]}
+
+    def encode(self):
+        """Raw deterministic encoding of the counters, without the header."""
+        lines = []
+        for (kind, value), cell in sorted(self._stats.items()):
+            head = ";".join("%d,%s" % (rank, rid) for rank, rid in cell[1])
+            lines.append("\t".join((kind, value, str(cell[0]), head)))
+        return "\n".join(lines).encode("utf-8")
 
     def dump(self, meter=None):
-        cells = [[kind, value, cell[0], [rid for _rank, rid in cell[1]]]
-                 for (kind, value), cell in self._stats.items()]
-        payload = {"records": self.records, "cells": cells}
-        return HEADER + json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        packed = zlib.compressobj(9, zlib.DEFLATED, -15)
+        return HEADER + packed.compress(self.encode()) + packed.flush()
 
     @classmethod
     def load(cls, data):
         if not data.startswith(HEADER):
             raise ValueError("bad index header")
-        payload = json.loads(data[len(HEADER):].decode("utf-8"))
+        raw = zlib.decompress(data[len(HEADER):], -15).decode("utf-8")
         instance = cls()
-        instance.records = list(payload.get("records", []))
-        for kind, value, n, top in payload.get("cells", []):
-            instance._stats[(kind, value)] = [int(n), [(0, rid) for rid in top]]
+        for line in raw.split("\n"):
+            if not line:
+                continue
+            kind, value, n, head = line.split("\t")
+            cell = []
+            if head:
+                for pair in head.split(";"):
+                    rank, rid = pair.split(",", 1)
+                    cell.append((int(rank), rid))
+            instance._stats[(kind, value)] = [int(n), cell]
         return instance
 
 

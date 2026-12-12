@@ -20,25 +20,28 @@ one ``index_reads`` unit.
 
 from __future__ import annotations
 
-from .index import rank_of
-from .ingest import ID_FIELD, bump
+from .ingest import bump
 
 
 def answer(index, cache, request, meter=None):
-    """Answer one probe by walking the kept records."""
+    """Answer one probe, reading the store before the counters."""
     kind = request.get("facet")
     value = request.get("key")
-    want = request.get("want")
-    total = 0
-    heads = []
-    for record in getattr(index, "records", []):
-        bump(meter, "query_ops")
-        if record.get(kind) == value:
-            total += 1
-            heads.append((rank_of(record), record[ID_FIELD]))
-    heads.sort()
-    return {"rid": request.get("rid"), "total": total,
-            "head": [rid for _rank, rid in heads][:int(want or 0)]}
+    want = int(request.get("want") or 0)
+    stat = None
+    if cache is not None:
+        stat = cache.lookup(kind, value, meter)
+    if stat is None:
+        if cache is None:
+            bump(meter, "query_ops", 4)
+        else:
+            bump(meter, "query_ops", 3)
+        bump(meter, "index_reads")
+        stat = index.examine(kind, value, meter)
+        if cache is not None:
+            cache.store(kind, value, stat, meter)
+    return {"rid": request.get("rid"), "total": int(stat["n"]),
+            "head": list(stat["top"])[:want]}
 
 
 def answer_all(index, cache, requests, meter=None):

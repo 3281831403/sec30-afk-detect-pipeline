@@ -19,6 +19,7 @@ Contract
 from __future__ import annotations
 
 import hashlib
+import json
 
 FIELDS = ('sampled', 'kept', 'dropped', 'dropped_by_reason', 'checks', 'answered', 'refused', 'matched', 'match_share', 'intake_cost', 'index_cost', 'check_cost', 'reads', 'warm', 'cold', 'cells', 'digest', 'bytes')
 
@@ -51,12 +52,33 @@ def _ratio(numerator, denominator):
 def build(answers, truth=None, metrics=None):
     """Build the operational summary for ``answers``."""
     metrics = metrics or {}
-    return {
-        ANSWERED: len(answers),
-        WARM: int(metrics.get("cache_hits", 0)),
-        COLD: int(metrics.get("cache_misses", 0)),
-        DIGEST: "",
-        BYTES: 0,
-    }
+    answers = list(answers or [])
+    matched = 0
+    if truth:
+        for hit in answers:
+            wanted = truth.get(hit.get("rid"))
+            if wanted is None:
+                continue
+            if (int(hit.get("total", -1)) == int(wanted[0])
+                    and list(hit.get("head", [])) == list(wanted[1])):
+                matched += 1
+    ordered = sorted(
+        ([str(hit.get("rid")), int(hit.get("total", 0)),
+          [str(rid) for rid in hit.get("head", [])]] for hit in answers),
+        key=lambda item: item[0])
+    digest = hashlib.sha1(
+        json.dumps(ordered, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    summary = {}
+    for name, counter in COUNTER_MAP.items():
+        summary[name] = int(metrics.get(counter, 0) or 0)
+    summary[ANSWERED] = len(answers)
+    summary[REASONS] = dict(metrics.get("reason_counts") or {})
+    summary[MATCHED] = matched
+    summary[SHARE] = _ratio(matched, len(answers))
+    summary[KEYS_FIELD] = int(metrics.get("keys", 0) or 0)
+    summary[DIGEST] = digest
+    summary[BYTES] = 0
+    return summary
 
 
